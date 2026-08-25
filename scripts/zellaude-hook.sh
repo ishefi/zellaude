@@ -134,5 +134,8 @@ if [ "$HOOK_EVENT" = "PermissionRequest" ]; then
   fi
 fi
 
-# Send to plugin (hook is already async, no need to background)
-zellij pipe --name "zellaude" -- "$PAYLOAD"
+if command -v timeout >/dev/null 2>&1; then
+  timeout 5 zellij pipe --name "zellaude" -- "$PAYLOAD" || true
+else
+  zellij pipe --name "zellaude" -- "$PAYLOAD" || true
+fi

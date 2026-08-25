@@ -166,4 +166,6 @@ pub struct State {
     pub menu_click_regions: Vec<MenuClickRegion>,
     pub config_loaded: bool,
     pub hooks_installed: bool,
+    pub own_plugin_id: u32,
+    pub pending_close: Option<crate::close::PendingClose>,
 }
