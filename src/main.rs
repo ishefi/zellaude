@@ -4,7 +4,10 @@ mod render;
 mod state;
 mod tab_pane_map;
 
-use state::{unix_now, unix_now_ms, HookPayload, MenuAction, SessionInfo, Settings, State, ViewMode};
+use state::{
+    unix_now, unix_now_ms, ClickAction, HookPayload, MenuAction, SessionInfo, Settings, State,
+    ViewMode,
+};
 use std::collections::BTreeMap;
 use zellij_tile::prelude::*;
 
@@ -12,6 +15,7 @@ const DONE_TIMEOUT: u64 = 30;
 const TIMER_INTERVAL: f64 = 1.0;
 const FLASH_TICK: f64 = 0.25;
 
+#[cfg(not(test))]
 register_plugin!(State);
 
 impl ZellijPlugin for State {
@@ -84,10 +88,13 @@ impl ZellijPlugin for State {
                     ViewMode::Normal => {
                         for region in &self.click_regions {
                             if col >= region.start_col && col < region.end_col {
-                                if region.is_waiting {
-                                    focus_terminal_pane(region.pane_id, false);
-                                } else {
-                                    switch_tab_to(region.tab_index as u32 + 1);
+                                match region.action {
+                                    ClickAction::FocusPane(pane_id) => {
+                                        focus_terminal_pane(pane_id, false);
+                                    }
+                                    ClickAction::SwitchTab(tab_index) => {
+                                        switch_tab_to(tab_index as u32 + 1);
+                                    }
                                 }
                                 return false;
                             }
@@ -240,6 +247,17 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    fn has_elapsed_display(&self) -> bool {
+        self.settings.elapsed_time
+            && self.tabs.iter().any(|tab| {
+                let mut sessions = self.sessions.values()
+                    .filter(|s| s.tab_index == Some(tab.position));
+                let first = sessions.next();
+                first.is_some_and(|s| unix_now().saturating_sub(s.last_event_ts) >= DONE_TIMEOUT)
+                    && sessions.next().is_none()
+            })
+    }
+
     fn rebuild_pane_map(&mut self) {
         if let Some(ref manifest) = self.pane_manifest {
             self.pane_to_tab = tab_pane_map::build_pane_to_tab_map(&self.tabs, manifest);
@@ -303,17 +321,6 @@ impl State {
         self.flash_deadlines.len() != before
     }
 
-    fn has_elapsed_display(&self) -> bool {
-        if !self.settings.elapsed_time {
-            return false;
-        }
-        let now = unix_now();
-        self.sessions.values().any(|s| {
-            !matches!(s.activity, state::Activity::Idle)
-                && now.saturating_sub(s.last_event_ts) >= DONE_TIMEOUT
-        })
-    }
-
     fn request_sync(&self) {
         pipe_message_to_plugin(MessageToPlugin::new("zellaude:request"));
     }
@@ -365,7 +372,13 @@ impl State {
             let dominated = self
                 .sessions
                 .get(&pane_id)
-                .map(|existing| session.last_event_ts > existing.last_event_ts)
+                .map(|existing| {
+                    if session.last_ts_ms > 0 || existing.last_ts_ms > 0 {
+                        session.last_ts_ms > existing.last_ts_ms
+                    } else {
+                        session.last_event_ts > existing.last_event_ts
+                    }
+                })
                 .unwrap_or(true);
             if dominated {
                 // Refresh tab name from our local pane map

@@ -1,0 +1,21 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Test render and settings behavior
+        run: cargo test --locked --target x86_64-unknown-linux-gnu
+      - name: Build WASM plugin
+        run: cargo build --locked --release --target wasm32-wasip1

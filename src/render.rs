@@ -1,5 +1,5 @@
 use crate::state::{
-    unix_now, unix_now_ms, Activity, ClickRegion, FlashMode, MenuAction, MenuClickRegion,
+    unix_now, unix_now_ms, Activity, ClickAction, ClickRegion, FlashMode, MenuAction, MenuClickRegion,
     NotifyMode, SessionInfo, SettingKey, State, ViewMode,
 };
 use std::fmt::Write;
@@ -11,20 +11,6 @@ struct Style {
     r: u8,
     g: u8,
     b: u8,
-}
-
-fn activity_priority(activity: &Activity) -> u8 {
-    match activity {
-        Activity::Waiting => 8,
-        Activity::Tool(_) => 7,
-        Activity::Thinking => 6,
-        Activity::Prompting => 5,
-        Activity::Notification => 4,
-        Activity::Init => 3,
-        Activity::Done => 2,
-        Activity::AgentDone => 1,
-        Activity::Idle => 0,
-    }
 }
 
 fn activity_style(activity: &Activity) -> Style {
@@ -60,12 +46,41 @@ fn bg(r: u8, g: u8, b: u8) -> String {
 }
 
 fn display_width(s: &str) -> usize {
-    s.chars().count()
+    s.chars()
+        .filter(|&c| c != '\u{FE0E}' && c != '\u{FE0F}')
+        .count()
+}
+
+const SYMBOL_CELL: usize = 2;
+
+fn symbol_visual_cols(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '\u{FE0E}' | '\u{FE0F}' => 0,
+            '⚡' | '⚙' | '▶' | '⚠' => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+fn elapsed_label(sessions: &[&SessionInfo], enabled: bool, now: u64) -> Option<String> {
+    if !enabled || sessions.len() != 1 {
+        return None;
+    }
+    let secs = now.saturating_sub(sessions[0].last_event_ts);
+    if secs < 30 {
+        None
+    } else if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else {
+        Some(format!("{}h", secs / 3600))
+    }
 }
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
-const ELAPSED_THRESHOLD: u64 = 30;
 const SEPARATOR: &str = "\u{e0b0}";
 
 type Color = (u8, u8, u8);
@@ -74,7 +89,7 @@ const PREFIX_BG: Color = (60, 50, 80);
 const PREFIX_BG_SETTINGS: Color = (100, 70, 140);
 const TAB_BG_ACTIVE: Color = (140, 100, 200);
 const TAB_BG_INACTIVE: Color = (80, 75, 110);
-const FLASH_BG_BRIGHT: Color = (80, 80, 30);
+const FLASH_FG_BRIGHT: Color = (255, 255, 80);
 
 /// Write a powerline arrow: fg=from_bg, bg=to_bg, then separator char.
 fn arrow(buf: &mut String, col: &mut usize, from: Color, to: Color) {
@@ -85,16 +100,6 @@ fn arrow(buf: &mut String, col: &mut usize, from: Color, to: Color) {
         bg(to.0, to.1, to.2),
     );
     *col += 1;
-}
-
-fn format_elapsed(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}h", secs / 3600)
-    }
 }
 
 fn mode_style(mode: InputMode) -> (Color, &'static str) {
@@ -230,10 +235,8 @@ fn render_tabs(
     prefix_bg: Color,
     prefix_width: usize,
 ) {
-    let now_s = unix_now();
     let now_ms = unix_now_ms();
 
-    // Sort tabs by position
     let mut tabs: Vec<&TabInfo> = state.tabs.iter().collect();
     tabs.sort_by_key(|t| t.position);
 
@@ -243,66 +246,70 @@ fn render_tabs(
         return;
     }
 
-    // For each tab, find the best (highest-priority) Claude session
-    let best_sessions: Vec<Option<&SessionInfo>> = tabs
+    let tab_sessions: Vec<Vec<&SessionInfo>> = tabs
         .iter()
         .map(|tab| {
-            state
+            let mut sessions: Vec<&SessionInfo> = state
                 .sessions
                 .values()
                 .filter(|s| s.tab_index == Some(tab.position))
-                .max_by_key(|s| activity_priority(&s.activity))
+                .collect();
+            // Pane IDs are scoped by kind. Ignore plugin geometry even when
+            // its ID collides with a terminal pane's ID.
+            let positions: std::collections::HashMap<_, _> = state.pane_manifest
+                .as_ref()
+                .and_then(|m| m.panes.get(&tab.position))
+                .into_iter()
+                .flatten()
+                .filter(|p| !p.is_plugin)
+                .map(|p| (p.id, (p.pane_y, p.pane_x)))
+                .collect();
+            sessions.sort_by_key(|s| {
+                let (y, x) = positions.get(&s.pane_id).copied()
+                    .unwrap_or((usize::MAX, usize::MAX));
+                (y, x, s.pane_id)
+            });
+            sessions
         })
         .collect();
 
-    // Pre-compute elapsed strings (only for Claude tabs)
-    let elapsed_strs: Vec<Option<String>> = best_sessions
+    let now = unix_now();
+    let elapsed_strs: Vec<_> = tab_sessions.iter()
+        .map(|sessions| elapsed_label(sessions, state.settings.elapsed_time, now))
+        .collect();
+
+    let per_tab_fixed: Vec<usize> = tab_sessions
         .iter()
-        .map(|session: &Option<&SessionInfo>| {
-            if !state.settings.elapsed_time {
-                return None;
+        .enumerate()
+        .map(|(i, sessions)| {
+            if sessions.is_empty() {
+                2
+            } else {
+                let n = sessions.len();
+                SYMBOL_CELL * n + (n - 1) + 2
+                    + elapsed_strs[i].as_ref().map_or(0, |s| 1 + s.len())
             }
-            session.and_then(|s| {
-                let elapsed = now_s.saturating_sub(s.last_event_ts);
-                if elapsed >= ELAPSED_THRESHOLD {
-                    Some(format_elapsed(elapsed))
-                } else {
-                    None
-                }
-            })
         })
         .collect();
 
-    // Compute overhead: varies per tab type
-    let total_elapsed_width: usize = elapsed_strs
-        .iter()
-        .map(|e: &Option<String>| e.as_ref().map_or(0, |s| s.len() + 1))
-        .sum();
-    let per_tab_overhead: usize = best_sessions
-        .iter()
-        .map(|s: &Option<&SessionInfo>| if s.is_some() { 4 } else { 2 })
-        .sum();
-    let overhead = prefix_width + 2 * count + per_tab_overhead + total_elapsed_width;
-    let max_name_len = if overhead < cols {
-        ((cols - overhead) / count).min(20)
-    } else {
-        0
-    };
+    let fixed_total: usize =
+        prefix_width + 2 * count + per_tab_fixed.iter().sum::<usize>();
+    let remaining = cols.saturating_sub(fixed_total);
+    let name_budget = (remaining / count).min(21);
+    let max_name_len = if name_budget >= 2 { name_budget - 1 } else { 0 };
 
     let mut prev_bg = prefix_bg;
 
     for (i, tab) in tabs.iter().enumerate() {
-        // Stop if we'd overflow — need room for at least arrow + closing arrow
         let arrows_needed = if prev_bg == prefix_bg { 1 } else { 2 };
-        if *col + arrows_needed + 3 > cols {
+        if *col + arrows_needed + per_tab_fixed[i] + 1 > cols {
             break;
         }
 
-        let session = best_sessions[i];
-        let is_claude = session.is_some();
+        let sessions = &tab_sessions[i];
+        let is_claude = !sessions.is_empty();
         let tab_name = &tab.name;
 
-        // Truncate name
         let char_count = tab_name.chars().count();
         let truncated = if max_name_len == 0 {
             String::new()
@@ -313,31 +320,9 @@ fn render_tabs(
             tab_name.to_string()
         };
 
-        // Check flash for any session in this tab
-        let is_flash_bright = state
-            .sessions
-            .values()
-            .filter(|s| s.tab_index == Some(tab.position))
-            .any(|s| {
-                state
-                    .flash_deadlines
-                    .get(&s.pane_id)
-                    .map(|&deadline| now_ms < deadline && (now_ms / 250) % 2 == 0)
-                    .unwrap_or(false)
-            });
-
         let is_active = tab.active;
+        let tab_bg = if is_active { TAB_BG_ACTIVE } else { TAB_BG_INACTIVE };
 
-        // Pick tab background color
-        let tab_bg = if is_flash_bright {
-            FLASH_BG_BRIGHT
-        } else if is_active {
-            TAB_BG_ACTIVE
-        } else {
-            TAB_BG_INACTIVE
-        };
-
-        // Arrow: close previous segment, then open this tab
         if prev_bg == prefix_bg {
             arrow(buf, col, prev_bg, tab_bg);
         } else {
@@ -346,110 +331,128 @@ fn render_tabs(
         }
 
         let tab_bg_str = bg(tab_bg.0, tab_bg.1, tab_bg.2);
-        let region_start = *col;
 
         if is_claude {
-            let s = session.unwrap();
-            let style = activity_style(&s.activity);
-
-            let (sym_fg, name_fg, name_bold) = if is_flash_bright {
-                (fg(255, 255, 80), fg(255, 255, 80), true)
-            } else if is_active {
-                (fg(style.r, style.g, style.b), fg(255, 255, 255), true)
-            } else {
-                (fg(style.r, style.g, style.b), fg(120, 220, 220), false)
-            };
-
-            // Leading space
             let _ = write!(buf, "{tab_bg_str} ");
             *col += 1;
 
-            // Symbol
-            let _ = write!(buf, "{sym_fg}{}", style.symbol);
-            *col += display_width(style.symbol);
+            for (sym_idx, session) in sessions.iter().enumerate() {
+                let style = activity_style(&session.activity);
 
-            // Space + name
-            if !truncated.is_empty() {
-                let bold_str = if name_bold { BOLD } else { "" };
-                let _ = write!(buf, " {bold_str}{name_fg}{truncated}{RESET}{tab_bg_str}");
-                *col += 1 + display_width(&truncated);
-            }
+                let is_flashing = state
+                    .flash_deadlines
+                    .get(&session.pane_id)
+                    .map(|&deadline| now_ms < deadline && (now_ms / 250) % 2 == 0)
+                    .unwrap_or(false);
 
-            // Elapsed suffix
-            if let Some(ref es) = elapsed_strs[i] {
-                if *col + 1 + es.len() + 1 < cols {
-                    let _ = write!(buf, " {}{es}", fg(165, 160, 180));
-                    *col += 1 + es.len();
+                let sym_fg = if is_flashing {
+                    fg(FLASH_FG_BRIGHT.0, FLASH_FG_BRIGHT.1, FLASH_FG_BRIGHT.2)
+                } else {
+                    fg(style.r, style.g, style.b)
+                };
+
+                let region_start = *col;
+                let visual = symbol_visual_cols(style.symbol);
+                let pad = SYMBOL_CELL.saturating_sub(visual);
+                let _ = write!(buf, "{tab_bg_str}{sym_fg}{}", style.symbol);
+                for _ in 0..pad {
+                    let _ = write!(buf, " ");
+                }
+                *col += SYMBOL_CELL;
+
+                state.click_regions.push(ClickRegion {
+                    start_col: region_start,
+                    end_col: *col,
+                    action: ClickAction::FocusPane(session.pane_id),
+                });
+
+                if sym_idx + 1 < sessions.len() {
+                    let _ = write!(buf, "{tab_bg_str} ");
+                    *col += 1;
                 }
             }
 
-            // Fullscreen indicator
+            let name_start = *col;
+
+            if !truncated.is_empty() {
+                let needed = 1 + display_width(&truncated);
+                if cols.saturating_sub(*col) >= needed + 2 {
+                    let (name_fg_str, name_bold) = if is_active {
+                        (fg(255, 255, 255), true)
+                    } else {
+                        (fg(120, 220, 220), false)
+                    };
+                    let bold_str = if name_bold { BOLD } else { "" };
+                    let _ = write!(
+                        buf,
+                        "{tab_bg_str} {bold_str}{name_fg_str}{truncated}{RESET}{tab_bg_str}"
+                    );
+                    *col += needed;
+                }
+            }
+
+            if let Some(ref elapsed) = elapsed_strs[i] {
+                if *col + 1 + elapsed.len() + 1 < cols {
+                    let _ = write!(buf, " {}{elapsed}", fg(165, 160, 180));
+                    *col += 1 + elapsed.len();
+                }
+            }
+
             if tab.is_fullscreen_active && *col + 3 < cols {
                 let _ = write!(buf, " {}F{RESET}{tab_bg_str}", fg(255, 200, 60));
                 *col += 2;
             }
 
-            // Trailing space
             let _ = write!(buf, " ");
             *col += 1;
 
-            // Click region: if any session is waiting, use its pane_id for focus
-            let waiting_session = state
-                .sessions
-                .values()
-                .filter(|s| s.tab_index == Some(tab.position))
-                .find(|s| matches!(s.activity, Activity::Waiting));
-
-            state.click_regions.push(ClickRegion {
-                start_col: region_start,
-                end_col: *col,
-                tab_index: tab.position,
-                pane_id: waiting_session.map_or(0, |s| s.pane_id),
-                is_waiting: waiting_session.is_some(),
-            });
+            if *col > name_start {
+                state.click_regions.push(ClickRegion {
+                    start_col: name_start,
+                    end_col: *col,
+                    action: ClickAction::SwitchTab(tab.position),
+                });
+            }
         } else {
-            // Non-Claude tab: dimmer, no symbol
-            let name_fg = if is_active {
+            let region_start = *col;
+
+            let name_fg_str = if is_active {
                 fg(220, 215, 230)
             } else {
                 fg(170, 165, 185)
             };
             let name_bold = is_active;
 
-            // Leading space
             let _ = write!(buf, "{tab_bg_str} ");
             *col += 1;
 
-            // Name only (no symbol)
             if !truncated.is_empty() {
-                let bold_str = if name_bold { BOLD } else { "" };
-                let _ = write!(buf, "{bold_str}{name_fg}{truncated}{RESET}{tab_bg_str}");
-                *col += display_width(&truncated);
+                let needed = display_width(&truncated);
+                if cols.saturating_sub(*col) >= needed + 2 {
+                    let bold_str = if name_bold { BOLD } else { "" };
+                    let _ = write!(buf, "{bold_str}{name_fg_str}{truncated}{RESET}{tab_bg_str}");
+                    *col += needed;
+                }
             }
 
-            // Fullscreen indicator
             if tab.is_fullscreen_active && *col + 3 < cols {
                 let _ = write!(buf, " {}F{RESET}{tab_bg_str}", fg(255, 200, 60));
                 *col += 2;
             }
 
-            // Trailing space
             let _ = write!(buf, " ");
             *col += 1;
 
             state.click_regions.push(ClickRegion {
                 start_col: region_start,
                 end_col: *col,
-                tab_index: tab.position,
-                pane_id: 0,
-                is_waiting: false,
+                action: ClickAction::SwitchTab(tab.position),
             });
         }
 
         prev_bg = tab_bg;
     }
 
-    // Arrow from last tab → bar background (only if we rendered any tabs)
     if prev_bg != prefix_bg || count > 0 {
         arrow(buf, col, prev_bg, BAR_BG);
     }
@@ -569,4 +572,144 @@ fn render_settings_menu(state: &mut State, buf: &mut String, col: &mut usize) {
         end_col: *col,
         action: MenuAction::CloseMenu,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Settings;
+    use zellij_tile::prelude::{PaneInfo, PaneManifest};
+
+    fn session(pane_id: u32, tab: usize) -> SessionInfo {
+        SessionInfo {
+            session_id: format!("synthetic-{pane_id}"),
+            pane_id,
+            activity: Activity::Thinking,
+            tab_name: None,
+            tab_index: Some(tab),
+            last_event_ts: unix_now().saturating_sub(120),
+            cwd: None,
+            last_ts_ms: 0,
+        }
+    }
+
+    fn state(ids: &[u32]) -> State {
+        State {
+            tabs: vec![TabInfo { name: "test".into(), ..Default::default() }],
+            sessions: ids.iter().map(|&id| (id, session(id, 0))).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn render(state: &mut State, cols: usize) -> (String, usize) {
+        state.click_regions.clear();
+        let mut buf = String::new();
+        let mut col = 0;
+        render_tabs(state, &mut buf, &mut col, cols, PREFIX_BG, 0);
+        assert!(col <= cols, "render exceeded width {cols}: {col}");
+        (buf, col)
+    }
+
+    fn focus_order(state: &State) -> Vec<u32> {
+        state.click_regions.iter().filter_map(|r| match r.action {
+            ClickAction::FocusPane(id) => Some(id),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn geometry_orders_rows_then_columns_and_ignores_plugin_collisions() {
+        let mut state = state(&[1, 2, 3, 4, 5]);
+        let pane = |id, pane_y, pane_x, is_plugin| PaneInfo {
+            id, pane_y, pane_x, is_plugin, ..Default::default()
+        };
+        state.pane_manifest = Some(PaneManifest {
+            panes: [(0, vec![
+                pane(1, 10, 0, false),
+                pane(2, 0, 20, false),
+                pane(3, 0, 0, false),
+                pane(1, 0, 0, true),
+                pane(4, 0, 0, true),
+            ]), (1, vec![pane(5, 0, 0, false)])].into_iter().collect(),
+        });
+        render(&mut state, 120);
+        assert_eq!(focus_order(&state), vec![3, 2, 1, 4, 5]);
+    }
+
+    #[test]
+    fn missing_geometry_falls_back_to_pane_id() {
+        let mut state = state(&[3, 1, 2]);
+        render(&mut state, 120);
+        assert_eq!(focus_order(&state), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn elapsed_only_renders_for_one_session_when_enabled() {
+        let mut state = state(&[1]);
+        assert!(render(&mut state, 120).0.contains("2m"));
+        assert!(state.has_elapsed_display());
+        state.settings.elapsed_time = false;
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        assert!(!state.has_elapsed_display());
+        state.settings.elapsed_time = true;
+        state.sessions.insert(2, session(2, 0));
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        assert!(!state.has_elapsed_display());
+        state.sessions.clear();
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        assert!(!state.has_elapsed_display());
+    }
+
+    #[test]
+    fn elapsed_eligibility_is_per_tab_and_timer_starts_at_threshold() {
+        let mut state = state(&[1]);
+        state.sessions.get_mut(&1).unwrap().last_event_ts = unix_now();
+        assert!(!state.has_elapsed_display());
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        state.sessions.get_mut(&1).unwrap().last_event_ts = unix_now().saturating_sub(120);
+        state.tabs.push(TabInfo { position: 1, name: "other".into(), ..Default::default() });
+        state.sessions.insert(2, session(2, 1));
+        assert!(state.has_elapsed_display());
+        assert_eq!(render(&mut state, 120).0.matches("2m").count(), 2);
+    }
+
+    #[test]
+    fn elapsed_threshold_units_and_future_timestamp() {
+        let s = session(1, 0);
+        for (age, expected) in [(0, None), (29, None), (30, Some("30s")),
+            (59, Some("59s")), (60, Some("1m")), (3599, Some("59m")),
+            (3600, Some("1h"))] {
+            assert_eq!(elapsed_label(&[&s], true, s.last_event_ts + age).as_deref(), expected);
+        }
+        assert_eq!(elapsed_label(&[&s], true, s.last_event_ts - 1), None);
+    }
+
+    #[test]
+    fn elapsed_settings_default_deserialize_and_menu() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.elapsed_time);
+        let disabled: Settings = serde_json::from_str(r#"{"elapsed_time":false}"#).unwrap();
+        assert!(!disabled.elapsed_time);
+        let roundtrip: Settings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!roundtrip.elapsed_time);
+        let mut state = state(&[1]);
+        for enabled in [true, false] {
+            state.settings.elapsed_time = enabled;
+            state.menu_click_regions.clear();
+            let mut buf = String::new();
+            render_settings_menu(&mut state, &mut buf, &mut 0);
+            assert!(buf.contains(if enabled { "Elapsed time: on" } else { "Elapsed time: off" }));
+            assert!(state.menu_click_regions.iter().any(|r|
+                matches!(r.action, MenuAction::ToggleSetting(SettingKey::ElapsedTime))));
+        }
+    }
+
+    #[test]
+    fn elapsed_width_budget_stays_bounded() {
+        let mut state = state(&[1]);
+        // render_status_bar calls render_tabs only when col < cols.
+        for width in 1..100 {
+            render(&mut state, width);
+        }
+    }
 }
