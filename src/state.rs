@@ -109,6 +109,7 @@ impl FlashMode {
 pub struct Settings {
     pub notifications: NotifyMode,
     pub flash: FlashMode,
+    pub elapsed_time: bool,
     pub mode_indicator: bool,
 }
 
@@ -117,6 +118,7 @@ impl Default for Settings {
         Self {
             notifications: NotifyMode::Always,
             flash: FlashMode::Once,
+            elapsed_time: true,
             mode_indicator: true,
         }
     }
@@ -133,6 +135,7 @@ pub enum ViewMode {
 pub enum SettingKey {
     Notifications,
     Flash,
+    ElapsedTime,
     ModeIndicator,
 }
 

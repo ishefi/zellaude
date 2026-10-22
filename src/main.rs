@@ -15,6 +15,7 @@ const DONE_TIMEOUT: u64 = 30;
 const TIMER_INTERVAL: f64 = 1.0;
 const FLASH_TICK: f64 = 0.25;
 
+#[cfg(not(test))]
 register_plugin!(State);
 
 impl ZellijPlugin for State {
@@ -114,6 +115,10 @@ impl ZellijPlugin for State {
                                                 self.settings.flash =
                                                     self.settings.flash.cycle();
                                             }
+                                            state::SettingKey::ElapsedTime => {
+                                                self.settings.elapsed_time =
+                                                    !self.settings.elapsed_time;
+                                            }
                                             state::SettingKey::ModeIndicator => {
                                                 self.settings.mode_indicator =
                                                     !self.settings.mode_indicator;
@@ -158,7 +163,7 @@ impl ZellijPlugin for State {
                 } else {
                     set_timeout(TIMER_INTERVAL);
                 }
-                has_flashes || stale_changed || flash_changed
+                has_flashes || stale_changed || flash_changed || self.has_elapsed_display()
             }
             Event::PermissionRequestResult(_) => {
                 // Now that permissions are granted, mark as non-selectable
@@ -242,6 +247,17 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    fn has_elapsed_display(&self) -> bool {
+        self.settings.elapsed_time
+            && self.tabs.iter().any(|tab| {
+                let mut sessions = self.sessions.values()
+                    .filter(|s| s.tab_index == Some(tab.position));
+                let first = sessions.next();
+                first.is_some_and(|s| unix_now().saturating_sub(s.last_event_ts) >= DONE_TIMEOUT)
+                    && sessions.next().is_none()
+            })
+    }
+
     fn rebuild_pane_map(&mut self) {
         if let Some(ref manifest) = self.pane_manifest {
             self.pane_to_tab = tab_pane_map::build_pane_to_tab_map(&self.tabs, manifest);

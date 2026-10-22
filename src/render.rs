@@ -1,5 +1,5 @@
 use crate::state::{
-    unix_now_ms, Activity, ClickAction, ClickRegion, FlashMode, MenuAction, MenuClickRegion,
+    unix_now, unix_now_ms, Activity, ClickAction, ClickRegion, FlashMode, MenuAction, MenuClickRegion,
     NotifyMode, SessionInfo, SettingKey, State, ViewMode,
 };
 use std::fmt::Write;
@@ -61,6 +61,22 @@ fn symbol_visual_cols(s: &str) -> usize {
             _ => 1,
         })
         .sum()
+}
+
+fn elapsed_label(sessions: &[&SessionInfo], enabled: bool, now: u64) -> Option<String> {
+    if !enabled || sessions.len() != 1 {
+        return None;
+    }
+    let secs = now.saturating_sub(sessions[0].last_event_ts);
+    if secs < 30 {
+        None
+    } else if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else {
+        Some(format!("{}h", secs / 3600))
+    }
 }
 
 const RESET: &str = "\x1b[0m";
@@ -238,19 +254,40 @@ fn render_tabs(
                 .values()
                 .filter(|s| s.tab_index == Some(tab.position))
                 .collect();
-            sessions.sort_by_key(|s| s.pane_id);
+            // Pane IDs are scoped by kind. Ignore plugin geometry even when
+            // its ID collides with a terminal pane's ID.
+            let positions: std::collections::HashMap<_, _> = state.pane_manifest
+                .as_ref()
+                .and_then(|m| m.panes.get(&tab.position))
+                .into_iter()
+                .flatten()
+                .filter(|p| !p.is_plugin)
+                .map(|p| (p.id, (p.pane_y, p.pane_x)))
+                .collect();
+            sessions.sort_by_key(|s| {
+                let (y, x) = positions.get(&s.pane_id).copied()
+                    .unwrap_or((usize::MAX, usize::MAX));
+                (y, x, s.pane_id)
+            });
             sessions
         })
         .collect();
 
+    let now = unix_now();
+    let elapsed_strs: Vec<_> = tab_sessions.iter()
+        .map(|sessions| elapsed_label(sessions, state.settings.elapsed_time, now))
+        .collect();
+
     let per_tab_fixed: Vec<usize> = tab_sessions
         .iter()
-        .map(|sessions| {
+        .enumerate()
+        .map(|(i, sessions)| {
             if sessions.is_empty() {
                 2
             } else {
                 let n = sessions.len();
                 SYMBOL_CELL * n + (n - 1) + 2
+                    + elapsed_strs[i].as_ref().map_or(0, |s| 1 + s.len())
             }
         })
         .collect();
@@ -351,6 +388,13 @@ fn render_tabs(
                         "{tab_bg_str} {bold_str}{name_fg_str}{truncated}{RESET}{tab_bg_str}"
                     );
                     *col += needed;
+                }
+            }
+
+            if let Some(ref elapsed) = elapsed_strs[i] {
+                if *col + 1 + elapsed.len() + 1 < cols {
+                    let _ = write!(buf, " {}{elapsed}", fg(165, 160, 180));
+                    *col += 1 + elapsed.len();
                 }
             }
 
@@ -482,6 +526,23 @@ fn render_settings_menu(state: &mut State, buf: &mut String, col: &mut usize) {
         );
     }
 
+    // --- Elapsed time (bool) ---
+    {
+        let _ = write!(buf, "  ");
+        *col += 2;
+        let enabled = state.settings.elapsed_time;
+        let (symbol, sym_color, label_color) = if enabled {
+            ("●", fg(80, 200, 120), fg(255, 255, 255))
+        } else {
+            ("○", fg(100, 100, 100), fg(100, 100, 100))
+        };
+        let label = if enabled { "Elapsed time: on" } else { "Elapsed time: off" };
+        render_tristate(
+            buf, col, &mut state.menu_click_regions,
+            SettingKey::ElapsedTime, symbol, label, &sym_color, &label_color,
+        );
+    }
+
     // --- Mode indicator (bool) ---
     {
         let _ = write!(buf, "  ");
@@ -511,4 +572,144 @@ fn render_settings_menu(state: &mut State, buf: &mut String, col: &mut usize) {
         end_col: *col,
         action: MenuAction::CloseMenu,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Settings;
+    use zellij_tile::prelude::{PaneInfo, PaneManifest};
+
+    fn session(pane_id: u32, tab: usize) -> SessionInfo {
+        SessionInfo {
+            session_id: format!("synthetic-{pane_id}"),
+            pane_id,
+            activity: Activity::Thinking,
+            tab_name: None,
+            tab_index: Some(tab),
+            last_event_ts: unix_now().saturating_sub(120),
+            cwd: None,
+            last_ts_ms: 0,
+        }
+    }
+
+    fn state(ids: &[u32]) -> State {
+        State {
+            tabs: vec![TabInfo { name: "test".into(), ..Default::default() }],
+            sessions: ids.iter().map(|&id| (id, session(id, 0))).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn render(state: &mut State, cols: usize) -> (String, usize) {
+        state.click_regions.clear();
+        let mut buf = String::new();
+        let mut col = 0;
+        render_tabs(state, &mut buf, &mut col, cols, PREFIX_BG, 0);
+        assert!(col <= cols, "render exceeded width {cols}: {col}");
+        (buf, col)
+    }
+
+    fn focus_order(state: &State) -> Vec<u32> {
+        state.click_regions.iter().filter_map(|r| match r.action {
+            ClickAction::FocusPane(id) => Some(id),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn geometry_orders_rows_then_columns_and_ignores_plugin_collisions() {
+        let mut state = state(&[1, 2, 3, 4, 5]);
+        let pane = |id, pane_y, pane_x, is_plugin| PaneInfo {
+            id, pane_y, pane_x, is_plugin, ..Default::default()
+        };
+        state.pane_manifest = Some(PaneManifest {
+            panes: [(0, vec![
+                pane(1, 10, 0, false),
+                pane(2, 0, 20, false),
+                pane(3, 0, 0, false),
+                pane(1, 0, 0, true),
+                pane(4, 0, 0, true),
+            ]), (1, vec![pane(5, 0, 0, false)])].into_iter().collect(),
+        });
+        render(&mut state, 120);
+        assert_eq!(focus_order(&state), vec![3, 2, 1, 4, 5]);
+    }
+
+    #[test]
+    fn missing_geometry_falls_back_to_pane_id() {
+        let mut state = state(&[3, 1, 2]);
+        render(&mut state, 120);
+        assert_eq!(focus_order(&state), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn elapsed_only_renders_for_one_session_when_enabled() {
+        let mut state = state(&[1]);
+        assert!(render(&mut state, 120).0.contains("2m"));
+        assert!(state.has_elapsed_display());
+        state.settings.elapsed_time = false;
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        assert!(!state.has_elapsed_display());
+        state.settings.elapsed_time = true;
+        state.sessions.insert(2, session(2, 0));
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        assert!(!state.has_elapsed_display());
+        state.sessions.clear();
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        assert!(!state.has_elapsed_display());
+    }
+
+    #[test]
+    fn elapsed_eligibility_is_per_tab_and_timer_starts_at_threshold() {
+        let mut state = state(&[1]);
+        state.sessions.get_mut(&1).unwrap().last_event_ts = unix_now();
+        assert!(!state.has_elapsed_display());
+        assert!(!render(&mut state, 120).0.contains("2m"));
+        state.sessions.get_mut(&1).unwrap().last_event_ts = unix_now().saturating_sub(120);
+        state.tabs.push(TabInfo { position: 1, name: "other".into(), ..Default::default() });
+        state.sessions.insert(2, session(2, 1));
+        assert!(state.has_elapsed_display());
+        assert_eq!(render(&mut state, 120).0.matches("2m").count(), 2);
+    }
+
+    #[test]
+    fn elapsed_threshold_units_and_future_timestamp() {
+        let s = session(1, 0);
+        for (age, expected) in [(0, None), (29, None), (30, Some("30s")),
+            (59, Some("59s")), (60, Some("1m")), (3599, Some("59m")),
+            (3600, Some("1h"))] {
+            assert_eq!(elapsed_label(&[&s], true, s.last_event_ts + age).as_deref(), expected);
+        }
+        assert_eq!(elapsed_label(&[&s], true, s.last_event_ts - 1), None);
+    }
+
+    #[test]
+    fn elapsed_settings_default_deserialize_and_menu() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.elapsed_time);
+        let disabled: Settings = serde_json::from_str(r#"{"elapsed_time":false}"#).unwrap();
+        assert!(!disabled.elapsed_time);
+        let roundtrip: Settings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!roundtrip.elapsed_time);
+        let mut state = state(&[1]);
+        for enabled in [true, false] {
+            state.settings.elapsed_time = enabled;
+            state.menu_click_regions.clear();
+            let mut buf = String::new();
+            render_settings_menu(&mut state, &mut buf, &mut 0);
+            assert!(buf.contains(if enabled { "Elapsed time: on" } else { "Elapsed time: off" }));
+            assert!(state.menu_click_regions.iter().any(|r|
+                matches!(r.action, MenuAction::ToggleSetting(SettingKey::ElapsedTime))));
+        }
+    }
+
+    #[test]
+    fn elapsed_width_budget_stays_bounded() {
+        let mut state = state(&[1]);
+        // render_status_bar calls render_tabs only when col < cols.
+        for width in 1..100 {
+            render(&mut state, width);
+        }
+    }
 }
